@@ -13,6 +13,7 @@ import { gaussLegendre } from "../core/gauss";
 import { adaptiveSimpson, tanhSinh } from "../core/adaptive";
 import { monteCarlo1D } from "../core/monte-carlo";
 import { convergenceStudy, doublingSequence, PanelRule } from "../core/convergence";
+import { diskVolume, shellVolume } from "../core/revolution";
 import { REFERENCES } from "../reference";
 
 type Family = "rectangles" | "trapezoid" | "nodes" | "scatter" | "curve";
@@ -80,7 +81,9 @@ export function mountApp(root: HTMLElement): void {
 
   const curveCanvas = root.querySelector<HTMLCanvasElement>("#curve")!;
   const convCanvas = root.querySelector<HTMLCanvasElement>("#conv")!;
+  const solidCanvas = root.querySelector<HTMLCanvasElement>("#solid")!;
   const metrics = root.querySelector<HTMLDivElement>("#metrics")!;
+  const solidMetrics = root.querySelector<HTMLDivElement>("#solid-metrics")!;
 
   for (const m of METHODS) {
     const o = document.createElement("option");
@@ -99,6 +102,7 @@ export function mountApp(root: HTMLElement): void {
 
   const cctx = setupCanvas(curveCanvas, 800, 360);
   const vctx = setupCanvas(convCanvas, 800, 300);
+  const sctx = setupCanvas(solidCanvas, 800, 300);
 
   function currentMethod(): Method {
     return METHODS.find((m) => m.id === methodSel.value)!;
@@ -153,6 +157,14 @@ export function mountApp(root: HTMLElement): void {
 
     drawCurve(cctx, f, iv, method, p);
     drawConvergence(vctx, f, iv, truth);
+    drawSolid(sctx, f, iv);
+
+    const disk = diskVolume(f, iv);
+    const shell = shellVolume(f, iv);
+    solidMetrics.innerHTML = `
+      ${metric("Disk volume (about x)", fmtNum(disk.volume), "accent")}
+      ${metric("Shell volume (about y)", fmtNum(shell.volume), "teal")}
+    `;
 
     metrics.innerHTML = `
       ${metric("Estimate", fmtNum(result.value), "accent")}
@@ -481,6 +493,91 @@ function drawConvergence(
   }
 }
 
+function drawSolid(ctx: CanvasRenderingContext2D, f: Integrand, iv: Interval): void {
+  const { w, h } = dims(ctx);
+  const padL = 24;
+  const padR = 24;
+  const padT = 16;
+  const padB = 16;
+  const plotW = w - padL - padR;
+  const plotH = h - padT - padB;
+  const cy = padT + plotH / 2;
+
+  ctx.clearRect(0, 0, w, h);
+
+  const N = 160;
+  const radii: number[] = [];
+  for (let i = 0; i < N; i += 1) {
+    const x = iv.a + ((iv.b - iv.a) * i) / (N - 1);
+    const r = Math.abs(f(x));
+    radii.push(Number.isFinite(r) ? r : 0);
+  }
+  const sorted = [...radii].filter((r) => Number.isFinite(r)).sort((a, b) => a - b);
+  const rMax = sorted.length ? sorted[Math.floor(sorted.length * 0.98)] || sorted[sorted.length - 1] : 1;
+  if (rMax <= 0) return;
+  const sy = (plotH / 2 - 14) / rMax;
+  const clamp = (r: number) => Math.min(r, rMax * 1.08) * sy;
+  const X = (i: number) => padL + (plotW * i) / (N - 1);
+
+  // Silhouette fill (top envelope then bottom envelope reversed).
+  const grad = ctx.createLinearGradient(0, cy - plotH / 2, 0, cy + plotH / 2);
+  grad.addColorStop(0, "rgba(52,211,180,0.30)");
+  grad.addColorStop(0.5, "rgba(124,147,255,0.22)");
+  grad.addColorStop(1, "rgba(52,211,180,0.30)");
+  ctx.beginPath();
+  for (let i = 0; i < N; i += 1) ctx.lineTo(X(i), cy - clamp(radii[i]));
+  for (let i = N - 1; i >= 0; i -= 1) ctx.lineTo(X(i), cy + clamp(radii[i]));
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Cross-section rings (circles seen in perspective as narrow ellipses).
+  ctx.strokeStyle = "rgba(52,211,180,0.4)";
+  ctx.lineWidth = 1;
+  const rings = 15;
+  for (let k = 1; k < rings; k += 1) {
+    const i = Math.round(((N - 1) * k) / rings);
+    const ry = clamp(radii[i]);
+    if (ry <= 0) continue;
+    ctx.beginPath();
+    ctx.ellipse(X(i), cy, Math.max(1, ry * 0.24), ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // End caps.
+  ctx.strokeStyle = "rgba(124,147,255,0.9)";
+  ctx.lineWidth = 1.6;
+  for (const i of [0, N - 1]) {
+    const ry = clamp(radii[i]);
+    if (ry <= 0.5) continue;
+    ctx.beginPath();
+    ctx.ellipse(X(i), cy, Math.max(1, ry * 0.24), ry, 0, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  // Top and bottom envelopes.
+  ctx.strokeStyle = INDIGO;
+  ctx.lineWidth = 1.8;
+  for (const sign of [-1, 1]) {
+    ctx.beginPath();
+    for (let i = 0; i < N; i += 1) {
+      const y = cy + sign * clamp(radii[i]);
+      if (i === 0) ctx.moveTo(X(i), y); else ctx.lineTo(X(i), y);
+    }
+    ctx.stroke();
+  }
+
+  // Axis of revolution.
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.setLineDash([4, 4]);
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(padL, cy);
+  ctx.lineTo(padL + plotW, cy);
+  ctx.stroke();
+  ctx.setLineDash([]);
+}
+
 const SHELL = `
   <header class="masthead">
     <div><h1>Integration Engine <span>&mdash; numerical quadrature</span></h1></div>
@@ -502,6 +599,12 @@ const SHELL = `
           <span class="key"><span class="chip" style="background:#7c93ff"></span>Simpson</span>
           <span class="key"><span class="chip" style="background:#ff6b6b"></span>Gauss-Legendre</span>
         </div>
+      </div>
+      <div class="card">
+        <h2>Solid of revolution</h2>
+        <div class="canvas-frame"><canvas id="solid"></canvas></div>
+        <div class="metrics" id="solid-metrics"></div>
+        <div class="legend"><span>The shaded region rotated about the x-axis (disks); the y-axis volume (shells) is listed too.</span></div>
       </div>
     </section>
     <aside class="panel">
