@@ -416,10 +416,12 @@ function drawConvergence(
   const floor = 1e-16;
   const allErr: number[] = [];
   const data = series.map((s) => {
-    const pts = convergenceStudy(s.rule, f, iv, truth, seq).map((pt) => {
+    // Use the requested count for the x-axis: single-interval rules like Gauss
+    // report panels=1, so reading it back would stack every point at x=1.
+    const pts = convergenceStudy(s.rule, f, iv, truth, seq).map((pt, i) => {
       const e = Math.max(pt.error, floor);
       allErr.push(e);
-      return { x: Math.log10(pt.panels), y: Math.log10(e) };
+      return { x: Math.log10(seq[i]), y: Math.log10(e) };
     });
     return { ...s, pts };
   });
@@ -429,7 +431,9 @@ function drawConvergence(
   const yHi = Math.log10(Math.max(...allErr));
   const yLo = Math.log10(Math.max(Math.min(...allErr), floor));
   const yTop = Math.ceil(yHi);
-  const yBot = Math.floor(yLo);
+  // One decade of margin below the smallest error so a rule that reaches the
+  // round-off floor (Gauss on a smooth integrand) stays off the bottom edge.
+  const yBot = Math.floor(yLo) - 1;
 
   const px = (x: number) => padL + ((x - xMin) / (xMax - xMin)) * plotW;
   const py = (y: number) => padT + (1 - (y - yBot) / (yTop - yBot)) * plotH;
