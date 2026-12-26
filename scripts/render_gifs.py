@@ -15,6 +15,23 @@ import subprocess
 
 import cairocffi as cairo
 
+MASK = 0xFFFFFFFF
+
+
+class Random:
+    """mulberry32, matching the engine's RNG, for reproducible Monte Carlo."""
+
+    def __init__(self, seed=1):
+        self.state = (seed & MASK) or 0x9E3779B9
+
+    def next(self):
+        self.state = (self.state + 0x6D2B79F5) & MASK
+        t = self.state
+        t = ((t ^ (t >> 15)) * (t | 1)) & MASK
+        t ^= (t + ((t ^ (t >> 7)) * (t | 61)) & MASK) & MASK
+        t &= MASK
+        return ((t ^ (t >> 14)) & MASK) / 4294967296
+
 
 # --- Quadrature (mirrors src/core) ----------------------------------------
 def midpoint(f, a, b, n):
@@ -391,12 +408,293 @@ def render_solid(outdir):
     print(f"  revolution.gif ({kb} KB)")
 
 
+# --- 4. Adaptive subdivision ----------------------------------------------
+def adaptive_leaves(f, a, b, tol, maxdepth=20):
+    leaves = []
+
+    def simp(a1, b1, fa, fb, fm):
+        return (b1 - a1) / 6 * (fa + 4 * fm + fb)
+
+    def rec(a1, b1, fa, fb, fm, whole, tol1, depth):
+        m = (a1 + b1) / 2
+        lm, rm = (a1 + m) / 2, (m + b1) / 2
+        flm, frm = f(lm), f(rm)
+        left, right = simp(a1, m, fa, fm, flm), simp(m, b1, fm, fb, frm)
+        if depth <= 0 or abs(left + right - whole) <= 15 * tol1:
+            leaves.append((a1, b1))
+            return
+        rec(a1, m, fa, fm, flm, left, tol1 / 2, depth - 1)
+        rec(m, b1, fm, fb, frm, right, tol1 / 2, depth - 1)
+
+    fa, fb = f(a), f(b)
+    m = (a + b) / 2
+    fm = f(m)
+    rec(a, b, fa, fb, fm, simp(a, b, fa, fb, fm), tol, maxdepth)
+    return leaves
+
+
+def render_adaptive(outdir):
+    H = 340
+    # A sharply peaked integrand so the subdivision clustering is obvious.
+    f = lambda x: math.exp(-120 * (x - 0.35) ** 2) + 0.15 * math.exp(-40 * (x - 0.8) ** 2)
+    a, b = 0.0, 1.0
+    padL, padR, padT, padB = 40, 16, 56, 26
+    plotW, plotH = W - padL - padR, H - padT - padB
+
+    frames_dir = os.path.join(outdir, "_f_adapt")
+    os.makedirs(frames_dir, exist_ok=True)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    ctx = cairo.Context(surface)
+
+    cols = 400
+    ys = [f(a + (b - a) * i / cols) for i in range(cols + 1)]
+    ymax = max(ys) * 1.12
+    ymin = -0.05 * ymax
+    px = lambda x: padL + (x - a) / (b - a) * plotW
+    py = lambda y: padT + (1 - (y - ymin) / (ymax - ymin)) * plotH
+    y0 = py(0)
+
+    tols = [10 ** e for e in [-1, -1.5, -2, -2.5, -3, -3.5, -4, -4.5, -5, -5.5, -6]]
+
+    def frame(tol):
+        ctx.set_source_rgb(*BG)
+        ctx.rectangle(0, 0, W, H)
+        ctx.fill()
+        leaves = adaptive_leaves(f, a, b, tol)
+        header(ctx, "Adaptive Simpson", f"tolerance={tol:.1e}   panels={len(leaves):3d}")
+
+        # shaded area
+        ctx.new_path()
+        ctx.move_to(px(a), y0)
+        for i in range(cols + 1):
+            ctx.line_to(px(a + (b - a) * i / cols), py(ys[i]))
+        ctx.line_to(px(b), y0)
+        ctx.close_path()
+        ctx.set_source_rgba(*INDIGO, 0.12)
+        ctx.fill()
+
+        # panel boundaries (cluster where the function is hard)
+        ctx.set_source_rgba(*TEAL, 0.55)
+        ctx.set_line_width(1)
+        bounds = sorted({round(l[0], 12) for l in leaves} | {round(l[1], 12) for l in leaves})
+        for xb in bounds:
+            ctx.move_to(px(xb), py(ymax))
+            ctx.line_to(px(xb), y0)
+            ctx.stroke()
+
+        # curve
+        ctx.set_source_rgb(*INDIGO)
+        ctx.set_line_width(1.9)
+        ctx.new_path()
+        for i in range(cols + 1):
+            (ctx.move_to if i == 0 else ctx.line_to)(px(a + (b - a) * i / cols), py(ys[i]))
+        ctx.stroke()
+
+        # axis
+        ctx.set_source_rgba(1, 1, 1, 0.1)
+        ctx.move_to(padL, y0)
+        ctx.line_to(padL + plotW, y0)
+        ctx.stroke()
+
+    fi = 0
+    for tol in tols:
+        for _ in range(4):
+            frame(tol)
+            surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+            fi += 1
+    for _ in range(16):
+        frame(tols[-1])
+        surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+        fi += 1
+    kb = assemble(frames_dir, os.path.join(outdir, "adaptive.gif"), 12)
+    print(f"  adaptive.gif ({kb} KB)")
+
+
+# --- 5. Monte Carlo darts --------------------------------------------------
+def render_montecarlo(outdir):
+    H = 340
+    f = math.sin
+    a, b = 0.0, math.pi
+    exact = 2.0
+    ymax = 1.05
+    padL, padR, padT, padB = 40, 16, 56, 26
+    plotW, plotH = W - padL - padR, H - padT - padB
+    px = lambda x: padL + (x - a) / (b - a) * plotW
+    py = lambda y: padT + (1 - y / ymax) * plotH
+    boxArea = (b - a) * ymax
+
+    rng = Random(2024)
+    pts = []  # (x, y, under)
+
+    frames_dir = os.path.join(outdir, "_f_mc")
+    os.makedirs(frames_dir, exist_ok=True)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    ctx = cairo.Context(surface)
+
+    def frame():
+        under = sum(1 for p in pts if p[2])
+        est = boxArea * under / len(pts) if pts else 0
+        ctx.set_source_rgb(*BG)
+        ctx.rectangle(0, 0, W, H)
+        ctx.fill()
+        header(ctx, "Monte Carlo", f"samples={len(pts):5d}   estimate={est:.4f}   error={abs(est - exact):.2e}")
+
+        # curve + area
+        ctx.new_path()
+        ctx.move_to(px(a), py(0))
+        cols = 300
+        for i in range(cols + 1):
+            x = a + (b - a) * i / cols
+            ctx.line_to(px(x), py(f(x)))
+        ctx.line_to(px(b), py(0))
+        ctx.close_path()
+        ctx.set_source_rgba(*INDIGO, 0.10)
+        ctx.fill()
+
+        # darts
+        for (x, y, under_) in pts:
+            ctx.set_source_rgba(*(TEAL if under_ else FAINT), 0.8 if under_ else 0.5)
+            ctx.arc(px(x), py(y), 1.5, 0, 2 * math.pi)
+            ctx.fill()
+
+        # curve line
+        ctx.set_source_rgb(*INDIGO)
+        ctx.set_line_width(1.9)
+        ctx.new_path()
+        for i in range(cols + 1):
+            x = a + (b - a) * i / cols
+            (ctx.move_to if i == 0 else ctx.line_to)(px(x), py(f(x)))
+        ctx.stroke()
+
+    fi = 0
+    per = 70
+    frames = 26
+    for _ in range(frames):
+        for _ in range(per):
+            x = a + (b - a) * rng.next()
+            y = ymax * rng.next()
+            pts.append((x, y, y <= f(x)))
+        frame()
+        surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+        fi += 1
+    for _ in range(16):
+        frame()
+        surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+        fi += 1
+    kb = assemble(frames_dir, os.path.join(outdir, "monte-carlo.gif"), 12)
+    print(f"  monte-carlo.gif ({kb} KB)")
+
+
+# --- 6. Tanh-sinh nodes ----------------------------------------------------
+def render_tanhsinh(outdir):
+    H = 320
+    f = lambda x: 1 / math.sqrt(x)
+    a, b = 0.0, 1.0
+    exact = 2.0
+    padL, padR, padT, padB = 40, 16, 56, 34
+    plotW, plotH = W - padL - padR, H - padT - padB
+    ydisp = 6.0  # clip the singular spike for display
+    px = lambda x: padL + (x - a) / (b - a) * plotW
+    py = lambda y: padT + (1 - min(y, ydisp) / ydisp) * plotH
+    y0 = py(0)
+
+    HALF_PI = math.pi / 2
+
+    def nodes_estimate(halfpts, tlimit=3.5):
+        h = tlimit / halfpts
+        s = 0.0
+        xs = []
+        for k in range(-halfpts, halfpts + 1):
+            t = k * h
+            u = HALF_PI * math.sinh(t)
+            x = math.tanh(u)
+            cosh = math.cosh(u)
+            w = HALF_PI * math.cosh(t) / (cosh * cosh)
+            xi = (a + b) / 2 + (b - a) / 2 * x
+            if xi <= a or xi >= b:
+                continue
+            s += w * f(xi)
+            xs.append(xi)
+        return xs, s * h * (b - a) / 2
+
+    frames_dir = os.path.join(outdir, "_f_ts")
+    os.makedirs(frames_dir, exist_ok=True)
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, W, H)
+    ctx = cairo.Context(surface)
+
+    cols = 400
+
+    def frame(halfpts):
+        xs, est = nodes_estimate(halfpts)
+        ctx.set_source_rgb(*BG)
+        ctx.rectangle(0, 0, W, H)
+        ctx.fill()
+        header(ctx, "Tanh-sinh quadrature", f"nodes={len(xs):3d}   estimate={est:.4f}   error={abs(est - exact):.1e}")
+
+        # curve (clipped) + area
+        ctx.new_path()
+        ctx.move_to(px(a), y0)
+        for i in range(1, cols + 1):
+            x = a + (b - a) * i / cols
+            ctx.line_to(px(x), py(f(x)))
+        ctx.line_to(px(b), y0)
+        ctx.close_path()
+        ctx.set_source_rgba(*INDIGO, 0.10)
+        ctx.fill()
+        ctx.set_source_rgb(*INDIGO)
+        ctx.set_line_width(1.9)
+        ctx.new_path()
+        started = False
+        for i in range(1, cols + 1):
+            x = a + (b - a) * i / cols
+            yv = f(x)
+            if yv > ydisp:
+                started = False
+                continue
+            (ctx.move_to if not started else ctx.line_to)(px(x), py(yv))
+            started = True
+        ctx.stroke()
+
+        # node ticks clustering toward the singular endpoint
+        ctx.set_source_rgba(*AMBER, 0.8)
+        ctx.set_line_width(1)
+        for xi in xs:
+            ctx.move_to(px(xi), y0 + 2)
+            ctx.line_to(px(xi), y0 + 14)
+            ctx.stroke()
+        ctx.set_source_rgba(*MUTED, 0.9)
+        ctx.select_font_face("DejaVu Sans Mono", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+        ctx.set_font_size(10)
+        ctx.move_to(padL, y0 + 28)
+        ctx.show_text("nodes cluster toward the endpoint singularity at x = 0")
+
+        ctx.set_source_rgba(1, 1, 1, 0.1)
+        ctx.move_to(padL, y0)
+        ctx.line_to(padL + plotW, y0)
+        ctx.stroke()
+
+    fi = 0
+    for hp in range(6, 61, 3):
+        frame(hp)
+        surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+        fi += 1
+    for _ in range(16):
+        frame(60)
+        surface.write_to_png(os.path.join(frames_dir, f"f{fi:04d}.png"))
+        fi += 1
+    kb = assemble(frames_dir, os.path.join(outdir, "tanh-sinh.gif"), 10)
+    print(f"  tanh-sinh.gif ({kb} KB)")
+
+
 def main():
     outdir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "docs"))
     os.makedirs(outdir, exist_ok=True)
     print("Rendering gallery GIFs:")
     render_refine(outdir)
     render_convergence(outdir)
+    render_adaptive(outdir)
+    render_montecarlo(outdir)
+    render_tanhsinh(outdir)
     render_solid(outdir)
     print("Done.")
 
